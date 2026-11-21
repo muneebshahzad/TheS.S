@@ -7363,10 +7363,10 @@ def load_digidokaan_payments_sync(force=False):
             )
             shipment_records = shipment_result if isinstance(shipment_result, list) else []
             if isinstance(settlement_result, dict):
-                return {**settlement_result, "records": shipment_records}
+                return settlement_result
             if shipment_records:
                 print(f"Official DigiDokaan settlement ledger unavailable; using shipment ledger: {settlement_result}")
-                return shipment_records
+                return payment_records_as_settlement_payload(shipment_records)
             if isinstance(settlement_result, Exception):
                 raise settlement_result
             if isinstance(shipment_result, Exception):
@@ -7374,6 +7374,26 @@ def load_digidokaan_payments_sync(force=False):
             return []
 
     return asyncio.run(run())
+
+
+def payment_records_as_settlement_payload(records):
+    """Adapt shipment records to the same settlement-ledger shape used by Al Karamat."""
+    ledger_rows = []
+    for record in records or []:
+        common = {
+            "tracking_no": record.get("tracking_number"),
+            "order_no": record.get("order_id"),
+            "order_date": record.get("created_at"),
+            "order_status": record.get("shipment_status"),
+            "price": record.get("order_amount"),
+            "cheque_no": record.get("settlement_id"),
+            "payment_status": "Paid" if record.get("payment_status") == "Settled" else "Not paid",
+        }
+        ledger_rows.append({**common, "payment_type": "COD", "amount": record.get("order_amount"), "sub_amount": 0})
+        deductions = sum(parse_money(record.get(key), 0) for key in ("delivery_charges", "other_charges", "reserve_amount"))
+        if deductions:
+            ledger_rows.append({**common, "payment_type": "Courier charges", "amount": 0, "sub_amount": deductions})
+    return {"balance": {}, "ready": {}, "ledger": {"data": ledger_rows}, "cheques": []}
 
 
 def _digidokaan_rows(payload):
@@ -7448,7 +7468,19 @@ def merge_shopify_digidokaan_payment_records(payments, shopify_orders):
     return {**payments, "records": records}
 
 
-def build_digidokaan_payment_dashboard(payments):
+def payment_tracking_statuses_from_orders(shopify_orders):
+    """Expose the latest courier status already refreshed by the main tracking pipeline."""
+    statuses = {}
+    for order in shopify_orders or []:
+        for item in order.get("line_items") or []:
+            tracking = str(item.get("tracking_number") or "").strip()
+            status = str(item.get("status") or "").strip()
+            if tracking and status and is_digidokaan_tracking(tracking, item.get("courier_name")):
+                statuses[tracking] = status
+    return statuses
+
+
+def build_digidokaan_payment_dashboard(payments, operational_metrics=None, shopify_orders=None, live_tracking_statuses=None):
     """Reconcile open ledger lines and paid-cheque shipment details once."""
     balance = payments.get("balance") or {}
     ledger = payments.get("ledger") or {}
@@ -7516,6 +7548,7 @@ def build_digidokaan_payment_dashboard(payments):
     shipments = []
     for group in grouped.values():
         cod = deductions = 0.0
+        courier_deductions = withholding_tax = 0.0
         linked_cheque = None
         cheque_id = ledger_cheque_status = ""
         entry_types = []
@@ -7527,36 +7560,42 @@ def build_digidokaan_payment_dashboard(payments):
             charge = parse_money(row.get("sub_amount"), 0)
             if "COD" in entry_type:
                 cod += amount
-            elif amount < 0 and not charge:
-                deductions += abs(amount)
-            deductions += abs(charge)
+            else:
+                deduction_value = abs(charge) if charge else (abs(amount) if amount < 0 else 0.0)
+                deductions += deduction_value
+                if any(marker in entry_type for marker in ("WHT", "TAX", "WITHHOLD")):
+                    withholding_tax += deduction_value
+                else:
+                    courier_deductions += deduction_value
             row_cheque_id = _payment_identifier(row, cheque_keys)
-            if row_cheque_id:
+            # Only the cheque on the COD row settles the merchant receivable.
+            # Delivery-charge and tax cheques are deductions, not COD payments.
+            if row_cheque_id and "COD" in entry_type:
                 cheque_id = row_cheque_id
                 linked_cheque = cheque_by_id.get(row_cheque_id.casefold()) or linked_cheque
                 ledger_cheque_status = str(row.get("cheque_status") or row.get("settlement_status") or row.get("payment_status") or "").strip() or ledger_cheque_status
-        if not linked_cheque:
-            for value in (group.get("tracking_no"), group.get("order_no"), group.get("reference")):
-                if value and value.casefold() in cheque_by_shipment:
-                    linked_cheque = cheque_by_shipment[value.casefold()]
-                    cheque_id = _payment_identifier(linked_cheque, cheque_keys)
-                    break
         settlement_status = str((linked_cheque or {}).get("status") or (linked_cheque or {}).get("settlement_status") or ledger_cheque_status).strip()
         normalized = settlement_status.casefold()
         explicitly_paid = bool(re.search(r"\bpaid\b", normalized)) or any(word in normalized for word in paid_words)
         explicitly_unpaid = "unpaid" in normalized or "not paid" in normalized
         if explicitly_unpaid:
             payment_status = "Not paid"
-        elif (linked_cheque or cheque_id) and explicitly_paid:
+        elif cheque_id and explicitly_paid:
             payment_status = "Paid"
-        elif linked_cheque or cheque_id:
+        elif cheque_id:
             payment_status = "Pending cheque" if not normalized or any(word in normalized for word in pending_words) else "Unconfirmed"
         else:
             payment_status = "Not paid"
+        effective_cod = cod
+        if not cheque_id and group.get("price", 0) > 0:
+            effective_cod = group["price"]
         group.update({
-            "cod": round(cod, 2), "deductions": round(deductions, 2),
-            "net": round(cod - deductions, 2), "entry_types": ", ".join(entry_types),
+            "cod": round(effective_cod, 2), "deductions": round(deductions, 2),
+            "courier_deductions": round(courier_deductions, 2),
+            "withholding_tax": round(withholding_tax, 2),
+            "net": round(effective_cod - deductions, 2), "entry_types": ", ".join(entry_types),
             "cheque_no": cheque_id, "cheque_status": settlement_status,
+            "live_courier_status": str((live_tracking_statuses or {}).get(group.get("tracking_no")) or "").strip(),
             "payment_status": payment_status,
         })
         shipments.append(group)
@@ -7610,6 +7649,8 @@ def build_digidokaan_payment_dashboard(payments):
             "price": cod,
             "cod": cod,
             "deductions": round(deductions, 2),
+            "courier_deductions": round(deductions, 2),
+            "withholding_tax": 0.0,
             "net": round(0 if is_paid else outstanding, 2),
             "entry_types": str(record.get("payment_mode") or "COD"),
             "cheque_no": str(record.get("settlement_id") or "").strip(),
@@ -7624,27 +7665,17 @@ def build_digidokaan_payment_dashboard(payments):
         ledger.get("total_order_price"),
         parse_money(ledger.get("total_cod"), sum(row["cod"] for row in shipments)),
     )
-    deduction_keys = ("total_delivery_charges", "total_sales_tax", "total_income_tax")
-    total_deductions = round(
-        sum(parse_money(ledger.get(key), 0) for key in deduction_keys)
-        if any(ledger.get(key) is not None for key in deduction_keys)
-        else sum(row["deductions"] for row in shipments),
-        2,
-    )
+    total_courier_deductions = round(sum(row.get("courier_deductions", 0) for row in shipments), 2)
+    total_withholding_tax = round(sum(row.get("withholding_tax", 0) for row in shipments), 2)
+    total_deductions = round(total_courier_deductions + total_withholding_tax, 2)
     paid_shipments = [row for row in shipments if row["payment_status"] == "Paid"]
     unpaid_shipments = [row for row in shipments if row["payment_status"] != "Paid"]
     delivered_shipments = [row for row in shipments if _is_digidokaan_delivered_status(row.get("order_status"))]
     deducted_shipments = [row for row in shipments if row["deductions"] > 0]
-    cheque_total = round(sum(parse_money(row.get("amount") or row.get("cheque_amount"), 0) for row in cheque_rows), 2)
-    if cheque_rows:
-        received = cheque_total
-    elif ledger.get("total_paid") is not None:
-        received = parse_money(ledger.get("total_paid"), 0)
-    elif balance.get("payment_received") is not None:
-        received = parse_money(balance.get("payment_received"), 0)
-    else:
-        received = round(sum(max(row["net"], 0) for row in paid_shipments), 2)
-    ledger_balance = round(sum(max(row["net"], 0) for row in unpaid_shipments), 2)
+    courier_deducted_shipments = [row for row in shipments if row.get("courier_deductions", 0) > 0]
+    tax_deducted_shipments = [row for row in shipments if row.get("withholding_tax", 0) > 0]
+    received = round(sum(max(row["net"], 0) for row in paid_shipments), 2)
+    ledger_balance = parse_money(ledger.get("total_balance"), sum(max(row["net"], 0) for row in unpaid_shipments))
     combined_cheques = [dict(row) for row in cheque_rows]
     known_cheques = {
         _payment_identifier(row, cheque_keys).casefold()
@@ -7661,20 +7692,105 @@ def build_digidokaan_payment_dashboard(payments):
                 "status": row.get("cheque_status") or row.get("settlement_status") or row.get("payment_status") or "Unconfirmed",
             })
             known_cheques.add(cheque_id.casefold())
+    for cheque in combined_cheques:
+        cheque_id = _payment_identifier(cheque, cheque_keys)
+        if not cheque_id:
+            continue
+        matching_rows = [
+            row for row in ledger_rows
+            if _payment_identifier(row, cheque_keys).casefold() == cheque_id.casefold()
+        ]
+        if parse_money(cheque.get("amount") or cheque.get("cheque_amount"), 0) <= 0 and matching_rows:
+            cheque_cod = cheque_deductions = 0.0
+            for row in matching_rows:
+                entry_type = str(row.get("payment_type") or row.get("payment_mode") or "").strip().upper()
+                amount = parse_money(row.get("amount"), 0)
+                charge = parse_money(row.get("sub_amount"), 0)
+                if "COD" in entry_type:
+                    cheque_cod += amount
+                elif amount < 0 and not charge:
+                    cheque_deductions += abs(amount)
+                cheque_deductions += abs(charge)
+            cheque["amount"] = round(max(cheque_cod - cheque_deductions, 0), 2)
+        if not (cheque.get("cheque_date") or cheque.get("settlement_date") or cheque.get("payment_date")):
+            dated_row = next((row for row in matching_rows if row.get("cheque_date") or row.get("settlement_date") or row.get("payment_date")), None)
+            if dated_row:
+                cheque["cheque_date"] = dated_row.get("cheque_date") or dated_row.get("settlement_date") or dated_row.get("payment_date")
     gross_shipments = [row for row in shipments if row.get("price", 0) > 0 or row.get("cod", 0) > 0]
     gross_cod = round(sum(row.get("price", 0) or row.get("cod", 0) for row in gross_shipments), 2)
     ready_shipments = [row for row in delivered_shipments if row["payment_status"] != "Paid"]
-    outstanding = round(sum(max(row["net"], 0) for row in ready_shipments), 2)
+    paid_tracking = {str(row.get("tracking_no") or "").strip() for row in paid_shipments if row.get("tracking_no")}
+    paid_references = {
+        str(row.get("reference") or row.get("order_no") or "").strip()
+        for row in paid_shipments if row.get("reference") or row.get("order_no")
+    }
+    ledger_tracking = {str(row.get("tracking_no") or "").strip() for row in shipments if row.get("tracking_no")}
+    ledger_references = {
+        str(row.get("reference") or row.get("order_no") or "").strip()
+        for row in shipments if row.get("reference") or row.get("order_no")
+    }
+    outstanding = round(sum(max(row["cod"], 0) for row in ready_shipments), 2)
+    outstanding_count = len(ready_shipments)
+    reconciled_ready_rows = set()
+    if shopify_orders is not None:
+        for order in shopify_orders or []:
+            financial_status = str(order.get("financial_status") or "").strip().casefold().replace(" ", "_")
+            if financial_status in PAID_FINANCIAL_STATUSES or normalize_status_bucket(order.get("status")) != "Delivered":
+                continue
+            reference = str(order.get("order_num") or order.get("order_id") or "").strip()
+            tracking_numbers = {
+                str(item.get("tracking_number") or "").strip()
+                for item in order.get("line_items") or []
+                if is_digidokaan_tracking(item.get("tracking_number"), item.get("courier_name"))
+            }
+            if not tracking_numbers or reference in paid_references or tracking_numbers.issubset(paid_tracking):
+                continue
+            unsettled_tracking = tracking_numbers - paid_tracking
+            if not unsettled_tracking:
+                continue
+            amount = parse_money(order.get("current_total_price", order.get("total_price", 0)), 0)
+            if tracking_numbers != unsettled_tracking:
+                subtotal = parse_money(order.get("current_subtotal_price", order.get("subtotal_price", 0)), 0)
+                unsettled_subtotal = sum(
+                    parse_money(item.get("unit_price"), 0) * int(item.get("quantity") or 0)
+                    for item in order.get("line_items") or []
+                    if str(item.get("tracking_number") or "").strip() in unsettled_tracking
+                )
+                amount = amount * unsettled_subtotal / subtotal if subtotal > 0 else 0
+            matched_ready = [
+                row for row in ready_shipments
+                if (reference and reference in {str(row.get("reference") or "").strip(), str(row.get("order_no") or "").strip()})
+                or str(row.get("tracking_no") or "").strip() in unsettled_tracking
+            ]
+            fresh_matches = [row for row in matched_ready if id(row) not in reconciled_ready_rows]
+            if fresh_matches:
+                outstanding += max(amount, 0) - sum(max(row["cod"], 0) for row in fresh_matches)
+                reconciled_ready_rows.update(id(row) for row in fresh_matches)
+                continue
+            if reference in ledger_references or tracking_numbers.issubset(ledger_tracking):
+                continue
+            outstanding += max(amount, 0)
+            outstanding_count += 1
+        outstanding = round(outstanding, 2)
+    stale_delivered_shipments = [
+        row for row in shipments
+        if normalize_status_bucket(row.get("live_courier_status")) == "Delivered"
+        and normalize_status_bucket(row.get("order_status")) != "Delivered"
+    ]
+    stale_delivered_value = round(sum(max(row.get("cod", 0), 0) for row in stale_delivered_shipments), 2)
     cards = [
         {"label": "Gross COD", "value": gross_cod, "count": len(gross_shipments), "note": "dispatched shipments"},
         {"label": "Total shipments", "value": len(shipments), "count": len(shipments), "note": f"PKR {gross_cod:,.2f} combined gross COD", "count_primary": True},
         {"label": "Payment received", "value": received, "count": len(paid_shipments), "note": "shipments explicitly linked to paid cheques"},
-        {"label": "Outstanding payment", "value": outstanding, "count": len(ready_shipments), "note": "delivered shipments awaiting settlement"},
-        {"label": "Ready for payout", "value": outstanding, "count": len(ready_shipments), "note": "delivered shipments not yet paid"},
-        {"label": "Courier deductions", "value": total_deductions, "count": len(deducted_shipments), "note": "shipments with recorded deductions"},
+        {"label": "Outstanding payment", "value": outstanding, "count": outstanding_count, "note": "live delivered COD orders without a paid-cheque match"},
+        {"label": "Ready for payout", "value": parse_money(balance.get("deliver_orders_payments"), 0), "count": None, "note": "DigiDokaan API reported ready-to-pay balance"},
+        {"label": "Delivered actual, DigiDokaan stale", "value": stale_delivered_value, "count": len(stale_delivered_shipments), "note": "direct courier says Delivered while DigiDokaan still shows an older status"},
+        {"label": "Courier deductions", "value": total_courier_deductions, "count": len(courier_deducted_shipments), "note": "delivery, insurance, reserve and other courier charges"},
+        {"label": "Withholding tax", "value": total_withholding_tax, "count": len(tax_deducted_shipments), "note": "sales-tax and income-tax deductions"},
+        {"label": "Total deductions", "value": total_deductions, "count": len(deducted_shipments), "note": "courier deductions plus withholding tax"},
         {"label": "Effective deduction", "value": total_deductions / gross_cod * 100 if gross_cod else 0, "count": len(deducted_shipments), "note": "percent of gross COD", "percent": True},
         {"label": "Delivered COD", "value": round(sum(row["cod"] for row in delivered_shipments), 2), "count": len(delivered_shipments), "note": "delivered shipments"},
-        {"label": "Ledger balance", "value": ledger_balance, "count": len(unpaid_shipments), "note": "all DigiDokaan shipments not confirmed paid"},
+        {"label": "Ledger balance", "value": ledger_balance, "count": len(unpaid_shipments), "note": "DigiDokaan API current net ledger balance"},
     ]
     return {"cards": cards, "shipments": shipments, "cheques": combined_cheques}
 
@@ -7742,9 +7858,12 @@ def payments():
         return redirect("/admin_portal?next=/payments")
     try:
         payment_payload = load_digidokaan_payments_sync()
-        payment_payload = merge_shopify_digidokaan_payment_records(payment_payload, order_details)
         payment_dashboard = (
-            build_digidokaan_payment_dashboard(payment_payload)
+            build_digidokaan_payment_dashboard(
+                payment_payload,
+                shopify_orders=order_details,
+                live_tracking_statuses=payment_tracking_statuses_from_orders(order_details),
+            )
             if isinstance(payment_payload, dict)
             else build_legacy_digidokaan_payment_dashboard(payment_payload)
         )
@@ -7766,7 +7885,6 @@ def payments_data():
         return jsonify(error="Authentication required"), 401
     try:
         payment_payload = load_digidokaan_payments_sync(force=request.args.get("refresh") == "1")
-        payment_payload = merge_shopify_digidokaan_payment_records(payment_payload, order_details)
         if isinstance(payment_payload, list):
             response = jsonify(
                 dashboard=build_legacy_digidokaan_payment_dashboard(payment_payload),
@@ -7778,7 +7896,11 @@ def payments_data():
             response.headers["Referrer-Policy"] = "no-referrer"
             response.headers["X-Content-Type-Options"] = "nosniff"
             return response
-        dashboard = build_digidokaan_payment_dashboard(payment_payload)
+        dashboard = build_digidokaan_payment_dashboard(
+            payment_payload,
+            shopify_orders=order_details,
+            live_tracking_statuses=payment_tracking_statuses_from_orders(order_details),
+        )
         records = [
             {
                 **row,

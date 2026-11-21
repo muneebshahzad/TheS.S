@@ -53,8 +53,8 @@
     {% for card in payment_dashboard.cards %}
       <div class="pay-card {% if loop.index <= 2 %}primary{% endif %}">
         <div class="pay-label">{{ card.label }}</div>
-        <div class="pay-value {% if loop.index <= 5 %}green{% endif %}{% if card.label == 'Courier deductions' %} red{% endif %}">{% if card.percent %}{{ '%.2f'|format(card.value) }}%{% elif card.count_primary %}{{ card.value|format_number }}{% else %}PKR {{ card.value|format_currency }}{% endif %}</div>
-        <div class="pay-note">{{ card.count|format_number }} {{ card.note }}</div>
+        <div class="pay-value {% if loop.index <= 5 %}green{% endif %}{% if card.label in ['Courier deductions', 'Withholding tax', 'Total deductions'] %} red{% endif %}">{% if card.percent %}{{ '%.2f'|format(card.value) }}%{% elif card.count_primary %}{{ card.value|format_number }}{% else %}PKR {{ card.value|format_currency }}{% endif %}</div>
+        <div class="pay-note">{% if card.count is not none %}{{ card.count|format_number }} {% endif %}{{ card.note }}</div>
       </div>
     {% endfor %}
   </div>
@@ -74,7 +74,7 @@
     <div class="pay-table-wrap"><table class="pay-table"><thead><tr><th>Order</th><th>Reference</th><th>Tracking</th><th>Order date</th><th>Courier status</th><th>Payment status</th><th>Cheque</th><th>COD</th><th>Deductions</th><th>Net balance</th></tr></thead><tbody>
       {% for row in payment_dashboard.shipments %}<tr>
         <td data-label="Order"><strong>{{ row.order_no or '—' }}</strong></td><td data-label="Reference">{{ row.reference or '—' }}</td><td data-label="Tracking">{{ row.tracking_no or '—' }}</td><td data-label="Date">{{ row.order_date or '—' }}</td>
-        <td data-label="Courier status"><span class="status">{{ row.order_status or '—' }}</span></td>
+        <td data-label="Courier status"><span class="status">{{ row.order_status or '—' }}</span>{% if row.live_courier_status and row.live_courier_status != row.order_status %}<div class="muted">Direct courier: {{ row.live_courier_status }}</div>{% endif %}</td>
         <td data-label="Payment status"><span class="status {% if row.payment_status == 'Paid' %}paid{% elif row.payment_status == 'Pending cheque' %}pending{% else %}unpaid{% endif %}">{{ row.payment_status }}</span></td>
         <td data-label="Cheque">{{ row.cheque_no or '—' }}{% if row.cheque_status %}<div class="muted">{{ row.cheque_status }}</div>{% endif %}</td>
         <td data-label="COD" class="money">PKR {{ row.cod|format_currency }}</td><td data-label="Deductions" class="money">PKR {{ row.deductions|format_currency }}</td><td data-label="Net balance" class="money">PKR {{ row.net|format_currency }}</td>

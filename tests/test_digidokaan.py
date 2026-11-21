@@ -501,7 +501,7 @@ def test_official_payment_dashboard_reconciles_non_ledger_order_inventory():
     assert len(rows) == 2
     assert cards["Gross COD"]["value"] == 3000
     assert cards["Total shipments"]["value"] == 2
-    assert cards["Outstanding payment"]["value"] == 950
+    assert cards["Outstanding payment"]["value"] == 1000
     assert rows["T2"]["order_status"] == "In Transit"
 
 
@@ -526,9 +526,9 @@ def test_official_payment_dashboard_includes_delivered_unpaid_tcs_record():
     dashboard = main.build_digidokaan_payment_dashboard(payments)
     cards = {card["label"]: card for card in dashboard["cards"]}
 
-    assert cards["Ready for payout"]["count"] == 1
-    assert cards["Ready for payout"]["value"] == 35199
-    assert cards["Outstanding payment"]["value"] == 35199
+    assert cards["Ready for payout"]["count"] is None
+    assert cards["Ready for payout"]["value"] == 0
+    assert cards["Outstanding payment"]["value"] == 35449
     assert dashboard["shipments"][0]["tracking_no"] == "173019191169"
 
 
@@ -547,10 +547,76 @@ def test_outstanding_is_delivered_unpaid_while_ledger_balance_includes_all_unpai
     }
     cards = {card["label"]: card for card in main.build_digidokaan_payment_dashboard(payments)["cards"]}
 
-    assert cards["Outstanding payment"]["value"] == 950
+    assert cards["Outstanding payment"]["value"] == 1000
     assert cards["Outstanding payment"]["count"] == 1
     assert cards["Ledger balance"]["value"] == 2850
     assert cards["Ledger balance"]["count"] == 2
+
+
+def test_deduction_cheque_does_not_mark_customer_cod_paid():
+    import main
+
+    payments = {
+        "balance": {},
+        "ledger": {"data": [
+            {"tracking_no": "173020134578", "order_status": "Delivered", "price": 4950, "payment_type": "COD", "amount": 4950},
+            {"tracking_no": "173020134578", "order_status": "Delivered", "payment_type": "DC", "sub_amount": 198, "cheque_no": "DC-CHEQUE"},
+        ]},
+        "cheques": [{"cheque_no": "DC-CHEQUE", "status": "Paid", "shipments": {"data": []}}],
+    }
+
+    shipment = main.build_digidokaan_payment_dashboard(payments)["shipments"][0]
+    assert shipment["payment_status"] == "Not paid"
+    assert shipment["cheque_no"] == ""
+
+
+def test_cod_cheque_and_deduction_breakdown_match_alkaramat():
+    import main
+
+    payments = {
+        "balance": {},
+        "ledger": {"data": [
+            {"tracking_no": "22322370234394", "order_status": "Delivered", "price": 4648, "payment_type": "COD", "amount": 4648, "cheque_no": "PAYMENT-CHEQUE"},
+            {"tracking_no": "22322370234394", "order_status": "Delivered", "payment_type": "DC", "sub_amount": 152, "cheque_no": "DC-CHEQUE"},
+            {"tracking_no": "22322370234394", "order_status": "Delivered", "payment_type": "WHT SALES TAX", "sub_amount": 92.96, "cheque_no": "TAX-CHEQUE"},
+        ]},
+        "cheques": [
+            {"cheque_no": "PAYMENT-CHEQUE", "status": "Paid", "shipments": {"data": []}},
+            {"cheque_no": "DC-CHEQUE", "status": "Paid", "shipments": {"data": []}},
+            {"cheque_no": "TAX-CHEQUE", "status": "Paid", "shipments": {"data": []}},
+        ],
+    }
+
+    dashboard = main.build_digidokaan_payment_dashboard(payments)
+    shipment = dashboard["shipments"][0]
+    cards = {card["label"]: card for card in dashboard["cards"]}
+    assert shipment["payment_status"] == "Paid"
+    assert shipment["cheque_no"] == "PAYMENT-CHEQUE"
+    assert shipment["courier_deductions"] == 152
+    assert shipment["withholding_tax"] == 92.96
+    assert cards["Courier deductions"]["value"] == 152
+    assert cards["Withholding tax"]["value"] == 92.96
+    assert cards["Total deductions"]["value"] == 244.96
+
+
+def test_direct_delivery_exposes_stale_digidokaan_status():
+    import main
+
+    payments = {
+        "balance": {},
+        "ledger": {"data": [{
+            "tracking_no": "22331570686328", "order_status": "Delivery In Transit",
+            "price": 7499, "payment_type": "COD", "amount": 7499,
+        }]},
+        "cheques": [],
+    }
+    dashboard = main.build_digidokaan_payment_dashboard(
+        payments,
+        live_tracking_statuses={"22331570686328": "Delivered"},
+    )
+    card = next(card for card in dashboard["cards"] if card["label"] == "Delivered actual, DigiDokaan stale")
+    assert card["count"] == 1
+    assert card["value"] == 7499
 
 
 def test_shopify_tracking_fills_capped_digidokaan_inventory_without_duplicates():
