@@ -102,6 +102,11 @@ from digidokaan import (
     summarize_payment_records as summarize_digidokaan_payment_records,
 )
 from trax import fetch_public_tracking_history, is_trax_tracking_number
+from tcs import (
+    fetch_public_tracking_history as fetch_tcs_tracking_history,
+    fetch_public_tracking_status as fetch_tcs_tracking_status,
+    is_tcs_tracking_number,
+)
 
 
 app = Flask(__name__)
@@ -3649,7 +3654,20 @@ async def fetch_tracking_data(session_obj, tracking_number, courier_name=""):
     if not tracking_number or tracking_number == "N/A":
         return {}
     if is_digidokaan_tracking(tracking_number, courier_name):
-        if is_trax_tracking_number(tracking_number):
+        if is_tcs_tracking_number(tracking_number):
+            digidokaan_result, tcs_result = await asyncio.gather(
+                fetch_digidokaan_tracking_history(session_obj, tracking_number),
+                fetch_tcs_tracking_history(session_obj, tracking_number),
+                return_exceptions=True,
+            )
+            history = digidokaan_result if isinstance(digidokaan_result, list) else []
+            direct_history = tcs_result if isinstance(tcs_result, list) else []
+            if direct_history:
+                digi_latest = tracking_history_latest_datetime(history)
+                tcs_latest = tracking_history_latest_datetime(direct_history)
+                if not history or (tcs_latest and (not digi_latest or tcs_latest > digi_latest)):
+                    return direct_history
+        elif is_trax_tracking_number(tracking_number):
             digidokaan_result, trax_result = await asyncio.gather(
                 fetch_digidokaan_tracking_history(session_obj, tracking_number),
                 fetch_public_tracking_history(session_obj, tracking_number),
@@ -3692,6 +3710,7 @@ def tracking_history_latest_datetime(history):
         parsed = None
         for fmt in (
             "%Y-%m-%d %H:%M:%S",
+            "%A %b %d, %Y %H:%M",
             "%d/%m/%Y %I:%M %p",
             "%d/%m/%Y %H:%M:%S",
             "%Y-%m-%dT%H:%M:%S",

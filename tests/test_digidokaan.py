@@ -272,9 +272,36 @@ def test_tcs_fulfillment_uses_digidokaan_tracking(monkeypatch):
         assert tracking_number == "173018543246"
         return expected
 
+    async def no_direct_history(_session, tracking_number):
+        assert tracking_number == "173018543246"
+        return []
+
     monkeypatch.setattr(main, "fetch_digidokaan_tracking_history", history)
+    monkeypatch.setattr(main, "fetch_tcs_tracking_history", no_direct_history)
     result = asyncio.run(main.fetch_tracking_data(object(), "173018543246", "TCS"))
     assert result == expected
+
+
+def test_newer_direct_tcs_history_wins_over_stale_digidokaan(monkeypatch):
+    monkeypatch.setenv("INITIALIZE_APP", "false")
+    import main
+
+    async def digidokaan_history(_session, _tracking_number):
+        return [{"TransactionDate": "26/11/2026 10:00 AM", "ProcessDescForPortal": "Booked"}]
+
+    async def direct_history(_session, tracking_number):
+        assert tracking_number == "173020509890"
+        return [{
+            "TransactionDate": "Saturday Nov 28, 2026 16:15",
+            "ProcessDescForPortal": "Delivered",
+            "TrackingSource": "TCS Direct",
+        }]
+
+    monkeypatch.setattr(main, "fetch_digidokaan_tracking_history", digidokaan_history)
+    monkeypatch.setattr(main, "fetch_tcs_tracking_history", direct_history)
+    result = asyncio.run(main.fetch_tracking_data(object(), "173020509890", "TCS"))
+    assert result[-1]["ProcessDescForPortal"] == "Delivered"
+    assert result[-1]["TrackingSource"] == "TCS Direct"
 
 
 def test_newer_direct_trax_history_wins_over_digidokaan(monkeypatch):
