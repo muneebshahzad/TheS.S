@@ -90,6 +90,40 @@ def test_stale_direct_delivery_counts_as_outstanding_and_values_reconcile():
     assert cards["Undelivered value"]["value"] == 2000
 
 
+def test_missing_ready_balance_is_unavailable_not_zero():
+    import main
+
+    dashboard = main.build_digidokaan_payment_dashboard({
+        "balance": {},
+        "ledger": {"data": []},
+        "cheques": [],
+    })
+    cards = {card["label"]: card for card in dashboard["cards"]}
+    assert cards["Ready for payout"]["value"] is None
+
+
+def test_payment_refresh_fetches_direct_courier_truth(monkeypatch):
+    import main
+
+    payments = {
+        "ledger": {"data": [{
+            "tracking_no": "173020509890",
+            "order_status": "Booked",
+            "payment_type": "COD",
+            "amount": 29950,
+        }]},
+        "cheques": [],
+    }
+
+    async def delivered(_client, tracking_number, _courier):
+        assert tracking_number == "173020509890"
+        return [{"ProcessDescForPortal": "Delivered", "TransactionDate": "2026-11-28 16:15:00"}]
+
+    monkeypatch.setattr(main, "fetch_tracking_data", delivered)
+    statuses = asyncio.run(main.fetch_payment_live_tracking_statuses(object(), payments))
+    assert statuses == {"173020509890": "Delivered"}
+
+
 def test_payment_page_refreshes_in_background_and_keeps_last_success(monkeypatch):
     import main
 

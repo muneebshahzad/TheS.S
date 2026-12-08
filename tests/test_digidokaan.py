@@ -576,8 +576,8 @@ def test_outstanding_is_delivered_unpaid_while_ledger_balance_includes_all_unpai
 
     assert cards["Outstanding payment"]["value"] == 1000
     assert cards["Outstanding payment"]["count"] == 1
-    assert cards["Ledger balance"]["value"] == 2850
-    assert cards["Ledger balance"]["count"] == 2
+    assert cards["Settlement API balance"]["value"] == 2850
+    assert cards["Settlement API balance"]["count"] is None
 
 
 def test_deduction_cheque_does_not_mark_customer_cod_paid():

@@ -7544,6 +7544,50 @@ def payment_tracking_statuses_from_orders(shopify_orders):
     return statuses
 
 
+async def fetch_payment_live_tracking_statuses(client, payments):
+    """Fetch direct courier truth for non-terminal DigiDokaan ledger shipments."""
+    candidates = {}
+    rows = list(_digidokaan_rows((payments or {}).get("ledger") or {}))
+    for cheque in (payments or {}).get("cheques") or []:
+        rows.extend(_digidokaan_rows((cheque or {}).get("shipments") or {}))
+    for row in rows:
+        tracking_number = _payment_identifier(row, ("tracking_no", "tracking_number", "consignment_no"))
+        digidokaan_status = str(row.get("order_status") or row.get("courier_status") or "").strip()
+        if not tracking_number or normalize_status_bucket(digidokaan_status) in {"Delivered", "RETURNED TO SHIPPER"}:
+            continue
+        if is_digidokaan_tracking(tracking_number):
+            candidates[tracking_number] = digidokaan_status
+    if not candidates:
+        return {}
+
+    semaphore = asyncio.Semaphore(20)
+
+    async def lookup(tracking_number):
+        async with semaphore:
+            data = await fetch_tracking_data(
+                client,
+                tracking_number,
+                courier_label_for_tracking("", tracking_number),
+            )
+            return summarize_tracking_result(tracking_number, data).get("status")
+
+    results = await asyncio.gather(*(lookup(number) for number in candidates), return_exceptions=True)
+    return {
+        number: str(status or "").strip()
+        for number, status in zip(candidates, results)
+        if not isinstance(status, Exception) and str(status or "").strip()
+    }
+
+
+def fetch_payment_live_tracking_statuses_sync(payments):
+    async def run():
+        timeout = aiohttp.ClientTimeout(total=90)
+        async with aiohttp.ClientSession(timeout=timeout) as client:
+            return await fetch_payment_live_tracking_statuses(client, payments)
+
+    return asyncio.run(run())
+
+
 def build_digidokaan_payment_dashboard(payments, operational_metrics=None, shopify_orders=None, live_tracking_statuses=None):
     """Reconcile open ledger lines and paid-cheque shipment details once."""
     balance = payments.get("balance") or {}
@@ -7845,6 +7889,11 @@ def build_digidokaan_payment_dashboard(payments, operational_metrics=None, shopi
             outstanding += max(amount, 0)
             outstanding_count += 1
         outstanding = round(outstanding, 2)
+    ready_for_payout_value = balance.get("deliver_orders_payments")
+    if ready_for_payout_value is not None and ready_for_payout_value != "":
+        ready_for_payout_value = parse_money(ready_for_payout_value)
+    else:
+        ready_for_payout_value = None
     stale_delivered_value = round(sum(max(row.get("cod", 0), 0) for row in stale_delivered_shipments), 2)
     shipment_gross_value = lambda row: max(row.get("price", 0) or row.get("cod", 0), 0)
     returned_shipments = [
@@ -7854,12 +7903,16 @@ def build_digidokaan_payment_dashboard(payments, operational_metrics=None, shopi
     delivered_value = round(sum(shipment_gross_value(row) for row in delivered_shipments), 2)
     returned_value = round(sum(shipment_gross_value(row) for row in returned_shipments), 2)
     undelivered_value = round(max(gross_cod - delivered_value - returned_value, 0), 2)
+    undelivered_count = sum(
+        normalize_status_bucket(row.get("order_status")) not in {"Delivered", "RETURNED TO SHIPPER"}
+        for row in gross_shipments
+    )
     cards = [
         {"label": "Gross COD", "value": gross_cod, "count": len(gross_shipments), "note": "dispatched shipments"},
         {"label": "Total shipments", "value": len(shipments), "count": len(shipments), "note": f"PKR {gross_cod:,.2f} combined gross COD", "count_primary": True},
         {"label": "Payment received", "value": received, "count": len(paid_shipments), "note": "shipments explicitly linked to paid cheques"},
         {"label": "Outstanding payment", "value": outstanding, "count": outstanding_count, "note": "all actual delivered COD orders without a paid-cheque match"},
-        {"label": "Ready for payout", "value": parse_money(balance.get("deliver_orders_payments"), 0), "count": None, "note": "DigiDokaan API reported ready-to-pay balance"},
+        {"label": "Ready for payout", "value": ready_for_payout_value, "count": None, "note": "DigiDokaan API reported ready-to-pay balance"},
         {"label": "Delivered actual, DigiDokaan stale", "value": stale_delivered_value, "count": len(stale_delivered_shipments), "note": "direct courier says Delivered while DigiDokaan still shows an older status"},
         {"label": "Courier deductions", "value": total_courier_deductions, "count": len(courier_deducted_shipments), "note": "delivery, insurance, reserve and other courier charges"},
         {"label": "Withholding tax", "value": total_withholding_tax, "count": len(tax_deducted_shipments), "note": "sales-tax and income-tax deductions"},
@@ -7867,8 +7920,8 @@ def build_digidokaan_payment_dashboard(payments, operational_metrics=None, shopi
         {"label": "Effective deduction", "value": total_deductions / gross_cod * 100 if gross_cod else 0, "count": len(deducted_shipments), "note": "percent of gross COD", "percent": True},
         {"label": "Delivered COD", "value": delivered_value, "count": len(delivered_shipments), "note": "delivered shipments"},
         {"label": "Returned value", "value": returned_value, "count": len(returned_shipments), "note": "shipments returned to shipper"},
-        {"label": "Undelivered value", "value": undelivered_value, "count": len(gross_shipments) - len(delivered_shipments) - len(returned_shipments), "note": "Gross COD minus delivered and returned values"},
-        {"label": "Ledger balance", "value": ledger_balance, "count": len(unpaid_shipments), "note": "DigiDokaan API current net ledger balance"},
+        {"label": "Undelivered value", "value": undelivered_value, "count": undelivered_count, "note": "COD shipments neither delivered nor returned in DigiDokaan"},
+        {"label": "Settlement API balance", "value": ledger_balance, "count": None, "note": "Reported by DigiDokaan's settlement API; this is not delivered-unpaid COD"},
     ]
     return {"cards": cards, "shipments": shipments, "cheques": combined_cheques}
 
@@ -7936,11 +7989,19 @@ payment_refresh_state = {"dashboard": None, "running": False, "error": "", "retr
 
 def load_payment_dashboard():
     payment_payload = load_digidokaan_payments_sync()
+    live_statuses = (
+        fetch_payment_live_tracking_statuses_sync(payment_payload)
+        if isinstance(payment_payload, dict)
+        else {}
+    )
     return (
         build_digidokaan_payment_dashboard(
             payment_payload,
             shopify_orders=order_details,
-            live_tracking_statuses=payment_tracking_statuses_from_orders(order_details),
+            live_tracking_statuses={
+                **payment_tracking_statuses_from_orders(order_details),
+                **live_statuses,
+            },
         )
         if isinstance(payment_payload, dict)
         else build_legacy_digidokaan_payment_dashboard(payment_payload)
