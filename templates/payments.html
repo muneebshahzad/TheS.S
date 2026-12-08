@@ -46,9 +46,19 @@
 <div class="pay-wrap">
   <div class="pay-head">
     <div><h1>DigiDokaan Payments</h1><p>Live COD balances, deductions and order-level settlement ledger.</p></div>
-    <span class="pay-chip">Read-only · refreshed every 6 hours</span>
+    <span class="pay-chip">Settlement data every 6 hours · reconciled with live tracking</span>
   </div>
-  {% if payments_error %}<div class="pay-error">{{ payments_error }}</div>{% endif %}
+  {% if payments_error %}
+    <div class="pay-error" role="status">
+      {{ payments_error }}
+      {% if payment_dashboard %} Showing the last successful refresh.{% endif %}
+      <a href="{{ request.full_path.rstrip('?') }}">Reload page</a>
+    </div>
+  {% endif %}
+  {% if payments_loading %}
+    <div class="pay-panel empty" role="status">Refreshing DigiDokaan payments…{% if payment_dashboard %} Showing the last successful refresh.{% endif %}</div>
+  {% endif %}
+  {% if payment_dashboard %}
   <div class="pay-grid">
     {% for card in payment_dashboard.cards %}
       <div class="pay-card {% if loop.index <= 2 %}primary{% endif %}">
@@ -82,5 +92,9 @@
     </tbody></table></div>
     {% else %}<div class="empty">No DigiDokaan shipment ledger entries are available.</div>{% endif %}
   </section>
+  {% endif %}
 </div>
+{% if payments_loading and not payment_dashboard %}
+<script>setTimeout(() => window.location.reload(), 10000);</script>
+{% endif %}
 {% endblock %}

@@ -121,11 +121,19 @@
   <div class="pending-topbar">
     <span class="pending-title">Pending Orders</span>
     <div style="flex:1"></div>
-    <span class="pending-waiting" style="font-size:11px;color:#858796;">{{ all_orders|length }} order{{ '' if all_orders|length == 1 else 's' }} waiting</span>
-    <button class="top-vendor-btn" type="button" onclick="focusVendorBuilder()">Vendor order · <span id="topVendorCount">0</span></button>
+    {% if pending_ready %}<span class="pending-waiting" style="font-size:11px;color:#858796;">{{ all_orders|length }} order{{ '' if all_orders|length == 1 else 's' }} waiting</span>
+    <button class="top-vendor-btn" type="button" onclick="focusVendorBuilder()">Vendor order · <span id="topVendorCount">0</span></button>{% endif %}
   </div>
 
   <div class="pending-scroll">
+    {% if pending_loading or pending_failed %}
+      <div class="section-card empty-state" role="status">
+        {% if pending_loading %}Refreshing pending orders…{% else %}Pending orders could not be refreshed.{% endif %}
+        {% if pending_ready %} Showing the last successful refresh.{% endif %}
+        {% if pending_ready or not pending_loading %}<a href="{{ request.full_path.rstrip('?') }}">Reload page</a>{% endif %}
+      </div>
+    {% endif %}
+    {% if pending_ready %}
     <div class="stats-grid">
       <div class="stat-card"><div class="stat-icon" style="background:rgba(78,115,223,0.1)">📋</div><div><div class="stat-label">Orders</div><div class="stat-value" style="color:#4e73df">{{ all_orders|length }}</div></div></div>
       <div class="stat-card"><div class="stat-icon" style="background:rgba(28,200,138,0.1)">📦</div><div><div class="stat-label">Unique Items</div><div class="stat-value" style="color:#1cc88a">{{ unique_item_count }}</div></div></div>
@@ -333,10 +341,11 @@
         {% endfor %}
       </div>
     </div>
+    {% endif %}
   </div>
 </div>
 
-<div class="vendor-dock" id="vendorDock">
+{% if pending_ready %}<div class="vendor-dock" id="vendorDock">
   <div class="vendor-dock-copy">
     <strong><span id="dockVendorCount">0</span> products · <span id="dockVendorUnits">0</span> units</strong>
     <span id="dockVendorCost">Estimated cost PKR 0</span>
@@ -837,4 +846,6 @@
     if (counter) counter.textContent = visible;
   });
 </script>
+{% endif %}
+{% if pending_loading and not pending_ready %}<script>setTimeout(() => window.location.reload(), 5000);</script>{% endif %}
 {% endblock %}

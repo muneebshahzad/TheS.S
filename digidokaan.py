@@ -827,10 +827,12 @@ async def _fetch_cheque_history(session, config, api_headers):
     cheques = []
     row_pattern = re.compile(r"<tr[^>]*class=[\"'][^\"']*\bcheque\b[^\"']*[\"'][^>]*>(.*?)</tr>", re.I | re.S)
     for row_html in row_pattern.findall(ledger_html):
-        id_match = re.search(r"merchant-ledger/([0-9a-f-]{20,})", row_html, re.I)
+        cells = [_plain_html(cell) for cell in re.findall(r"<td[^>]*>(.*?)</td>", row_html, re.I | re.S)]
+        id_match = re.search(r"merchant-ledger/(\d+|[0-9a-f-]{20,})(?=[/?#\"'\s<]|$)", row_html, re.I)
+        if not id_match and len(cells) > 1:
+            id_match = re.fullmatch(r"Cheque\s*[-–—:]\s*(\d+)", cells[1], re.I)
         if not id_match:
             continue
-        cells = [_plain_html(cell) for cell in re.findall(r"<td[^>]*>(.*?)</td>", row_html, re.I | re.S)]
         cheque_no = id_match.group(1)
         cheque = {
             "cheque_no": cheque_no,
@@ -848,7 +850,7 @@ async def _fetch_cheque_history(session, config, api_headers):
             ssl=_SSL_CONTEXT,
         ) as response:
             detail = await response.json(content_type=None)
-        cheque["shipments"] = detail if response.status == 200 and detail.get("code") == 200 else {"data": []}
+        cheque["shipments"] = detail if _digidokaan_response_ok(response.status, detail) and isinstance(detail.get("data"), list) else {"data": []}
         cheques.append(cheque)
     return cheques
 

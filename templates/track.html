@@ -927,6 +927,15 @@ function renderStats() {
   const fmt = n => n >= 1000 ? Math.round(n / 1000) + 'k' : Math.round(n).toString();
   const retCnt = (counts['Being Return'] || 0) + (counts['RETURNED TO SHIPPER'] || 0);
   const retAmt = (totals['Being Return'] || 0) + (totals['RETURNED TO SHIPPER'] || 0);
+  const processExcluded = new Set(['Delivered', 'Being Return', 'RETURNED TO SHIPPER', 'Booked', 'Un-Booked']);
+  let inProcessCount = 0, inProcessAmount = 0;
+  ORDER_DATA.forEach((order) => {
+    const status = effectiveOrderStatus(order);
+    if (!processExcluded.has(status)) {
+      inProcessCount += 1;
+      inProcessAmount += Number(order.total_price || 0);
+    }
+  });
   const fmtFull = n => Math.round(n).toLocaleString('en-PK');
 
   document.getElementById('statsStrip').innerHTML = `
@@ -950,6 +959,11 @@ function renderStats() {
       <span class="stat-val" style="color:#f6c23e">${counts['Out For Delivery']||0}</span>
       <span class="stat-pkr">Rs ${fmt(totals['Out For Delivery']||0)}</span>
       <span class="stat-lbl">Out For Del.</span>
+    </div>
+    <div class="stat">
+      <span class="stat-val" style="color:#36b9cc">${inProcessCount}</span>
+      <span class="stat-pkr">Rs ${fmt(inProcessAmount)}</span>
+      <span class="stat-lbl">In Process</span>
     </div>
     <div class="stat">
       <span class="stat-val" style="color:#e74a3b">${retCnt}</span>

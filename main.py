@@ -6296,8 +6296,7 @@ def tracking_summary(tracking_num):
         return jsonify({"success": False, "error": str(error)}), 500
 
 
-@app.route("/pending")
-def pending_orders():
+def build_pending_dashboard_snapshot():
     # Validate apparently booked Trax parcels before presenting vendor-order
     # quantities. Existing cached data stays available if either source fails.
     booked_trax_numbers = []
@@ -6318,13 +6317,59 @@ def pending_orders():
     all_orders, pending_items, summary = build_pending_items_table_data()
     beanbag_items = [item for item in pending_items if item.get("is_beanbag")]
     regular_items = [item for item in pending_items if not item.get("is_beanbag")]
+    return {
+        "all_orders": all_orders,
+        "pending_items": regular_items,
+        "beanbag_items": beanbag_items,
+        "unique_item_count": len(pending_items),
+        "summary": summary,
+    }
+
+
+pending_refresh_lock = threading.Lock()
+pending_refresh_state = {"snapshot": None, "running": False, "failed": False, "retry_at": 0.0}
+
+
+def refresh_pending_dashboard():
+    snapshot = None
+    try:
+        snapshot = build_pending_dashboard_snapshot()
+    except Exception:
+        app.logger.exception("Could not refresh pending orders")
+    finally:
+        with pending_refresh_lock:
+            if snapshot is not None:
+                pending_refresh_state["snapshot"] = snapshot
+            pending_refresh_state.update(
+                running=False,
+                failed=snapshot is None,
+                retry_at=time.monotonic() + 30,
+            )
+
+
+@app.route("/pending")
+def pending_orders():
+    with order_tracking_refresh_lock:
+        initial_sync = order_tracking_refresh_state["running"] and not order_tracking_refresh_state["updated_at"]
+    with pending_refresh_lock:
+        if not initial_sync and not pending_refresh_state["running"] and time.monotonic() >= pending_refresh_state["retry_at"]:
+            pending_refresh_state["running"] = True
+            try:
+                threading.Thread(target=refresh_pending_dashboard, daemon=True).start()
+            except RuntimeError:
+                app.logger.exception("Could not start pending orders refresh")
+                pending_refresh_state.update(running=False, failed=True, retry_at=time.monotonic() + 30)
+        state = pending_refresh_state.copy()
+    snapshot = state["snapshot"] or {
+        "all_orders": [], "pending_items": [], "beanbag_items": [],
+        "unique_item_count": 0, "summary": {},
+    }
     return render_template(
         "pending.html",
-        all_orders=all_orders,
-        pending_items=regular_items,
-        beanbag_items=beanbag_items,
-        unique_item_count=len(pending_items),
-        summary=summary,
+        **snapshot,
+        pending_ready=state["snapshot"] is not None,
+        pending_loading=initial_sync or state["running"],
+        pending_failed=state["failed"],
     )
 
 
@@ -7738,6 +7783,14 @@ def build_digidokaan_payment_dashboard(payments, operational_metrics=None, shopi
     gross_shipments = [row for row in shipments if row.get("price", 0) > 0 or row.get("cod", 0) > 0]
     gross_cod = round(sum(row.get("price", 0) or row.get("cod", 0) for row in gross_shipments), 2)
     ready_shipments = [row for row in delivered_shipments if row["payment_status"] != "Paid"]
+    stale_delivered_shipments = [
+        row for row in shipments
+        if normalize_status_bucket(row.get("live_courier_status")) == "Delivered"
+        and normalize_status_bucket(row.get("order_status")) != "Delivered"
+    ]
+    unpaid_stale_delivered_shipments = [
+        row for row in stale_delivered_shipments if row["payment_status"] != "Paid"
+    ]
     paid_tracking = {str(row.get("tracking_no") or "").strip() for row in paid_shipments if row.get("tracking_no")}
     paid_references = {
         str(row.get("reference") or row.get("order_no") or "").strip()
@@ -7748,8 +7801,9 @@ def build_digidokaan_payment_dashboard(payments, operational_metrics=None, shopi
         str(row.get("reference") or row.get("order_no") or "").strip()
         for row in shipments if row.get("reference") or row.get("order_no")
     }
-    outstanding = round(sum(max(row["cod"], 0) for row in ready_shipments), 2)
-    outstanding_count = len(ready_shipments)
+    live_outstanding_rows = ready_shipments + unpaid_stale_delivered_shipments
+    outstanding = round(sum(max(row["cod"], 0) for row in live_outstanding_rows), 2)
+    outstanding_count = len(live_outstanding_rows)
     reconciled_ready_rows = set()
     if shopify_orders is not None:
         for order in shopify_orders or []:
@@ -7791,24 +7845,29 @@ def build_digidokaan_payment_dashboard(payments, operational_metrics=None, shopi
             outstanding += max(amount, 0)
             outstanding_count += 1
         outstanding = round(outstanding, 2)
-    stale_delivered_shipments = [
-        row for row in shipments
-        if normalize_status_bucket(row.get("live_courier_status")) == "Delivered"
-        and normalize_status_bucket(row.get("order_status")) != "Delivered"
-    ]
     stale_delivered_value = round(sum(max(row.get("cod", 0), 0) for row in stale_delivered_shipments), 2)
+    shipment_gross_value = lambda row: max(row.get("price", 0) or row.get("cod", 0), 0)
+    returned_shipments = [
+        row for row in shipments
+        if normalize_status_bucket(row.get("order_status")) == "RETURNED TO SHIPPER"
+    ]
+    delivered_value = round(sum(shipment_gross_value(row) for row in delivered_shipments), 2)
+    returned_value = round(sum(shipment_gross_value(row) for row in returned_shipments), 2)
+    undelivered_value = round(max(gross_cod - delivered_value - returned_value, 0), 2)
     cards = [
         {"label": "Gross COD", "value": gross_cod, "count": len(gross_shipments), "note": "dispatched shipments"},
         {"label": "Total shipments", "value": len(shipments), "count": len(shipments), "note": f"PKR {gross_cod:,.2f} combined gross COD", "count_primary": True},
         {"label": "Payment received", "value": received, "count": len(paid_shipments), "note": "shipments explicitly linked to paid cheques"},
-        {"label": "Outstanding payment", "value": outstanding, "count": outstanding_count, "note": "live delivered COD orders without a paid-cheque match"},
+        {"label": "Outstanding payment", "value": outstanding, "count": outstanding_count, "note": "all actual delivered COD orders without a paid-cheque match"},
         {"label": "Ready for payout", "value": parse_money(balance.get("deliver_orders_payments"), 0), "count": None, "note": "DigiDokaan API reported ready-to-pay balance"},
         {"label": "Delivered actual, DigiDokaan stale", "value": stale_delivered_value, "count": len(stale_delivered_shipments), "note": "direct courier says Delivered while DigiDokaan still shows an older status"},
         {"label": "Courier deductions", "value": total_courier_deductions, "count": len(courier_deducted_shipments), "note": "delivery, insurance, reserve and other courier charges"},
         {"label": "Withholding tax", "value": total_withholding_tax, "count": len(tax_deducted_shipments), "note": "sales-tax and income-tax deductions"},
         {"label": "Total deductions", "value": total_deductions, "count": len(deducted_shipments), "note": "courier deductions plus withholding tax"},
         {"label": "Effective deduction", "value": total_deductions / gross_cod * 100 if gross_cod else 0, "count": len(deducted_shipments), "note": "percent of gross COD", "percent": True},
-        {"label": "Delivered COD", "value": round(sum(row["cod"] for row in delivered_shipments), 2), "count": len(delivered_shipments), "note": "delivered shipments"},
+        {"label": "Delivered COD", "value": delivered_value, "count": len(delivered_shipments), "note": "delivered shipments"},
+        {"label": "Returned value", "value": returned_value, "count": len(returned_shipments), "note": "shipments returned to shipper"},
+        {"label": "Undelivered value", "value": undelivered_value, "count": len(gross_shipments) - len(delivered_shipments) - len(returned_shipments), "note": "Gross COD minus delivered and returned values"},
         {"label": "Ledger balance", "value": ledger_balance, "count": len(unpaid_shipments), "note": "DigiDokaan API current net ledger balance"},
     ]
     return {"cards": cards, "shipments": shipments, "cheques": combined_cheques}
@@ -7871,27 +7930,65 @@ def build_legacy_digidokaan_payment_dashboard(records):
     return {"cards": cards, "shipments": shipments, "cheques": []}
 
 
+payment_refresh_lock = threading.Lock()
+payment_refresh_state = {"dashboard": None, "running": False, "error": "", "retry_at": 0.0}
+
+
+def load_payment_dashboard():
+    payment_payload = load_digidokaan_payments_sync()
+    return (
+        build_digidokaan_payment_dashboard(
+            payment_payload,
+            shopify_orders=order_details,
+            live_tracking_statuses=payment_tracking_statuses_from_orders(order_details),
+        )
+        if isinstance(payment_payload, dict)
+        else build_legacy_digidokaan_payment_dashboard(payment_payload)
+    )
+
+
+def refresh_payment_dashboard():
+    dashboard = None
+    error = ""
+    try:
+        dashboard = load_payment_dashboard()
+    except Exception:
+        app.logger.exception("Could not refresh DigiDokaan payments")
+        error = "DigiDokaan payments could not be refreshed."
+    finally:
+        with payment_refresh_lock:
+            if dashboard is not None:
+                payment_refresh_state["dashboard"] = dashboard
+            payment_refresh_state.update(
+                running=False,
+                error=error,
+                retry_at=time.monotonic() + (30 if error else 300),
+            )
+
+
 @app.route("/payments")
 def payments():
     if not admin_portal_is_authenticated():
         return redirect("/admin_portal?next=/payments")
-    try:
-        payment_payload = load_digidokaan_payments_sync()
-        payment_dashboard = (
-            build_digidokaan_payment_dashboard(
-                payment_payload,
-                shopify_orders=order_details,
-                live_tracking_statuses=payment_tracking_statuses_from_orders(order_details),
-            )
-            if isinstance(payment_payload, dict)
-            else build_legacy_digidokaan_payment_dashboard(payment_payload)
-        )
-        error = ""
-    except Exception as fetch_error:
-        print(f"Could not load DigiDokaan payments: {fetch_error}")
-        payment_dashboard = {"cards": [], "shipments": [], "cheques": []}
-        error = "DigiDokaan payment data is temporarily unavailable."
-    response = app.make_response(render_template("payments.html", payment_dashboard=payment_dashboard, payments_error=error))
+    with payment_refresh_lock:
+        if not payment_refresh_state["running"] and time.monotonic() >= payment_refresh_state["retry_at"]:
+            payment_refresh_state["running"] = True
+            try:
+                threading.Thread(target=refresh_payment_dashboard, daemon=True).start()
+            except RuntimeError:
+                app.logger.exception("Could not start DigiDokaan payments refresh")
+                payment_refresh_state.update(
+                    running=False,
+                    error="DigiDokaan payments could not be refreshed.",
+                    retry_at=time.monotonic() + 30,
+                )
+        state = payment_refresh_state.copy()
+    response = app.make_response(render_template(
+        "payments.html",
+        payment_dashboard=state["dashboard"],
+        payments_loading=state["running"],
+        payments_error=state["error"],
+    ))
     response.headers["Cache-Control"] = "private, no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Content-Type-Options"] = "nosniff"
